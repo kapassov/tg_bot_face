@@ -4,6 +4,8 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
+from openai import APIConnectionError, APITimeoutError, RateLimitError
 from sqlalchemy.orm import Session
 
 from app.ai.openai_client import analyze_face, generate_personal_insights, generate_protocol_copy, generate_report_copy
@@ -153,10 +155,6 @@ def regenerate_face_protocol_png_sync(db: Session, analysis: AnalysisRequest) ->
     analysis.face_protocol_image_path = relative_png
     analysis.protocol_version = "final_v1"
     analysis.protocol_image_path = relative_png
-    analysis.protocol_image_url = None
-    analysis.legacy_protocol_image_url = None
-    analysis.protocol_slide_paths = []
-    analysis.protocol_slide_copy = {}
     _sync_face_protocol_image_row(db, analysis, png_abs)
     db.commit()
     logger.info("Saved face protocol PNG: %s", png_abs)
@@ -328,20 +326,122 @@ def _run_analysis_pipeline(analysis_id: int) -> None:
         db.close()
 
 
+# Retry only on transient network / rate-limit / 5xx classes.
+# Permanent errors (bad photo, ValueError, RuntimeError) are NOT retried.
+_RETRYABLE_AI_ERRORS = (
+    APIConnectionError,
+    APITimeoutError,
+    RateLimitError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
 @celery_app.task(
     name="app.workers.tasks_analysis.run_analysis_pipeline",
     bind=True,
-    autoretry_for=(Exception,),
+    autoretry_for=_RETRYABLE_AI_ERRORS,
     retry_kwargs={"max_retries": settings.ai_retry_count},
     retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
 )
 def run_analysis_pipeline(self, analysis_id: int) -> None:
-    _run_analysis_pipeline(analysis_id)
+    try:
+        _run_analysis_pipeline(analysis_id)
+    except _RETRYABLE_AI_ERRORS:
+        raise  # will be auto-retried by Celery
+    except Exception:
+        # Permanent error: notify user once before re-raising for visibility.
+        try:
+            from app.workers.tasks_telegram import enqueue_analysis_failed_message
+
+            enqueue_analysis_failed_message(analysis_id)
+        except Exception:
+            logger.exception("Failed to enqueue user-failure notification")
+        raise
+
+
+# ── Admin-triggered regeneration tasks (kept off the web worker) ───
+@celery_app.task(
+    name="app.workers.tasks_analysis.regenerate_personal_insights_task",
+    bind=True,
+    autoretry_for=_RETRYABLE_AI_ERRORS,
+    retry_kwargs={"max_retries": 2},
+    retry_backoff=True,
+)
+def regenerate_personal_insights_task(self, analysis_id: int) -> None:
+    db = SessionLocal()
+    try:
+        analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
+        if not analysis:
+            return
+        regenerate_personal_insights_sync(db, analysis)
+    finally:
+        db.close()
+
+
+@celery_app.task(
+    name="app.workers.tasks_analysis.regenerate_protocol_copy_task",
+    bind=True,
+    autoretry_for=_RETRYABLE_AI_ERRORS,
+    retry_kwargs={"max_retries": 2},
+    retry_backoff=True,
+)
+def regenerate_protocol_copy_task(self, analysis_id: int) -> None:
+    db = SessionLocal()
+    try:
+        analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
+        if not analysis:
+            return
+        regenerate_protocol_copy_sync(db, analysis)
+    finally:
+        db.close()
+
+
+@celery_app.task(
+    name="app.workers.tasks_analysis.regenerate_face_protocol_png_task",
+    bind=True,
+    autoretry_for=_RETRYABLE_AI_ERRORS,
+    retry_kwargs={"max_retries": 2},
+    retry_backoff=True,
+)
+def regenerate_face_protocol_png_task(self, analysis_id: int) -> None:
+    db = SessionLocal()
+    try:
+        analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
+        if not analysis:
+            return
+        regenerate_face_protocol_png_sync(db, analysis)
+    finally:
+        db.close()
+
+
+def _enqueue_or_sync(task, args: list, *, queue: str) -> None:
+    try:
+        task.apply_async(args=args, queue=queue)
+    except Exception:
+        if settings.is_production:
+            logger.exception("Broker unavailable in production; refusing sync fallback")
+            raise
+        logger.warning("Broker unavailable; running %s synchronously (dev only)", task.name)
+        task.run(*args)
 
 
 def enqueue_analysis(analysis_id: int) -> None:
-    try:
-        run_analysis_pipeline.apply_async(args=[analysis_id], queue="analysis")
-    except Exception:
-        logger.warning("Celery broker unavailable, running analysis synchronously in current process")
-        _run_analysis_pipeline(analysis_id)
+    _enqueue_or_sync(run_analysis_pipeline, [analysis_id], queue="analysis")
+
+
+def enqueue_regenerate_personal_insights(analysis_id: int) -> None:
+    _enqueue_or_sync(regenerate_personal_insights_task, [analysis_id], queue="analysis")
+
+
+def enqueue_regenerate_protocol_copy(analysis_id: int) -> None:
+    _enqueue_or_sync(regenerate_protocol_copy_task, [analysis_id], queue="analysis")
+
+
+def enqueue_regenerate_face_protocol_png(analysis_id: int) -> None:
+    _enqueue_or_sync(regenerate_face_protocol_png_task, [analysis_id], queue="analysis")

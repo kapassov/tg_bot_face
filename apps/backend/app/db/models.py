@@ -4,8 +4,13 @@ import secrets
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+# Use JSONB on Postgres for indexable JSON columns, fall back to JSON on
+# SQLite (used in tests / dev). ``JSON().with_variant(...)`` keeps both alive.
+JSON_FIELD = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Base(DeclarativeBase):
@@ -98,12 +103,12 @@ class Lead(Base, TimestampMixin):
     telegram_user_id: Mapped[int] = mapped_column(ForeignKey("telegram_users.id", ondelete="CASCADE"), unique=True)
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(64), default=AnalysisStatus.WAITING_FOR_CONSENT, index=True)
-    selected_problems: Mapped[list[str]] = mapped_column(JSON, default=list)
+    selected_problems: Mapped[list[str]] = mapped_column(JSON_FIELD, default=list)
     report_opened: Mapped[bool] = mapped_column(Boolean, default=False)
     cta_clicked: Mapped[bool] = mapped_column(Boolean, default=False)
     source: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    utm: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    tags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    utm: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
+    tags: Mapped[list[str]] = mapped_column(JSON_FIELD, default=list)
     manager_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     telegram_user: Mapped[TelegramUser] = relationship(back_populates="lead")
@@ -113,35 +118,36 @@ class Lead(Base, TimestampMixin):
 
 class AnalysisRequest(Base, TimestampMixin):
     __tablename__ = "analysis_requests"
+    __table_args__ = (
+        Index("ix_analysis_status_created", "status", "created_at"),
+        Index("ix_analysis_lead_created", "lead_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_user_id: Mapped[int] = mapped_column(ForeignKey("telegram_users.id", ondelete="CASCADE"), index=True)
     lead_id: Mapped[int] = mapped_column(ForeignKey("leads.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(64), default=AnalysisStatus.WAITING_FOR_PHOTO, index=True)
-    selected_problems: Mapped[list[str]] = mapped_column(JSON, default=list)
+    selected_problems: Mapped[list[str]] = mapped_column(JSON_FIELD, default=list)
     original_photo_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # final_v1 is the only supported renderer; protocol_image_path / face_protocol_image_path
+    # are kept in sync (path-wise) for compatibility with consumers that read either.
     protocol_image_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    protocol_image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     protocol_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    protocol_slide_paths: Mapped[list[str]] = mapped_column(JSON, default=list)
-    protocol_slide_copy: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     face_protocol_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     face_protocol_image_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    protocol_copy_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    personal_insight_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    legacy_protocol_image_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    legacy_protocol_image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    protocol_copy_json: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
+    personal_insight_json: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
     after_photo_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     after_photo_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    after_photo_plan: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    after_photo_variants: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
-    after_photo_variant_paths: Mapped[list[str]] = mapped_column(JSON, default=list)
+    after_photo_plan: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
+    after_photo_variants: Mapped[list[dict[str, Any]]] = mapped_column(JSON_FIELD, default=list)
+    after_photo_variant_paths: Mapped[list[str]] = mapped_column(JSON_FIELD, default=list)
     after_photo_final_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    after_photo_quality_results: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    after_photo_quality_results: Mapped[list[dict[str, Any]]] = mapped_column(JSON_FIELD, default=list)
     after_photo_used_intensity: Mapped[str | None] = mapped_column(String(32), nullable=True)
     after_photo_retry_count: Mapped[int] = mapped_column(Integer, default=0)
-    analysis_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    report_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    analysis_json: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
+    report_json: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
     moderation_status: Mapped[str] = mapped_column(String(64), default="published")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -233,7 +239,7 @@ class KnowledgeChunk(Base, TimestampMixin):
     document_id: Mapped[int] = mapped_column(ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True)
     chunk_index: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(JSON_FIELD, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
     document: Mapped[KnowledgeDocument] = relationship(back_populates="chunks")
@@ -247,7 +253,7 @@ class PromptTemplate(Base, TimestampMixin):
     key: Mapped[str] = mapped_column(String(120), index=True)
     name: Mapped[str] = mapped_column(String(255))
     content: Mapped[str] = mapped_column(Text)
-    variables: Mapped[list[str]] = mapped_column(JSON, default=list)
+    variables: Mapped[list[str]] = mapped_column(JSON_FIELD, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
@@ -269,8 +275,8 @@ class BotSettings(Base, TimestampMixin):
     manual_moderation_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     regeneration_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     analysis_limit_per_user: Mapped[int] = mapped_column(Integer, default=3)
-    problem_catalog: Mapped[list[dict[str, str]]] = mapped_column(JSON, default=list)
-    ai_settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    problem_catalog: Mapped[list[dict[str, str]]] = mapped_column(JSON_FIELD, default=list)
+    ai_settings: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
 
 
 class Broadcast(Base, TimestampMixin):
@@ -281,8 +287,8 @@ class Broadcast(Base, TimestampMixin):
     message_type: Mapped[str] = mapped_column(String(64), default="text")
     text: Mapped[str | None] = mapped_column(Text, nullable=True)
     media_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    buttons: Mapped[list[dict[str, str]]] = mapped_column(JSON, default=list)
-    audience_filter: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    buttons: Mapped[list[dict[str, str]]] = mapped_column(JSON_FIELD, default=list)
+    audience_filter: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
     status: Mapped[str] = mapped_column(String(64), default="draft")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -304,23 +310,29 @@ class BroadcastRecipient(Base, TimestampMixin):
 
 class EventLog(Base, TimestampMixin):
     __tablename__ = "event_logs"
+    __table_args__ = (
+        Index("ix_event_logs_type_created", "event_type", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_user_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_users.id", ondelete="SET NULL"), nullable=True)
     lead_id: Mapped[int | None] = mapped_column(ForeignKey("leads.id", ondelete="SET NULL"), nullable=True)
     event_type: Mapped[str] = mapped_column(String(120), index=True)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
 
 
 class AiJobLog(Base, TimestampMixin):
     __tablename__ = "ai_job_logs"
+    __table_args__ = (
+        Index("ix_ai_job_logs_analysis_stage", "analysis_id", "stage"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     analysis_id: Mapped[int | None] = mapped_column(ForeignKey("analysis_requests.id", ondelete="CASCADE"), nullable=True, index=True)
     stage: Mapped[str] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(64))
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON_FIELD, default=dict)
 
     analysis: Mapped[AnalysisRequest | None] = relationship(back_populates="ai_logs")
 

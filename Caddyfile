@@ -1,0 +1,53 @@
+# Reverse proxy + automatic HTTPS for the production deployment.
+# Replace placeholders before running:
+#   - api.your-domain.com   → your backend host
+#   - app.your-domain.com   → your admin SPA + public-report SPA host
+# Run on the host (not inside compose) so cert renewal isn't tied to redeploys:
+#   caddy run --config Caddyfile
+#
+# Routing summary
+#   app.* — admin SPA + /report/<token> (React-Router) + everything else SPA
+#           → forwards to nginx on :5173 which already proxies /api/, /static/
+#             to backend internally over docker network.
+#   api.* — pure backend on :8000 (Telegram webhook lands here).
+
+api.your-domain.com {
+    encode gzip zstd
+    reverse_proxy 127.0.0.1:8000
+
+    # Defensive limits
+    request_body {
+        max_size 16MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+    }
+
+    # Log to a file you can ship to your aggregator.
+    log {
+        output file /var/log/caddy/api.log
+        format json
+    }
+}
+
+app.your-domain.com {
+    encode gzip zstd
+    reverse_proxy 127.0.0.1:5173
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    log {
+        output file /var/log/caddy/app.log
+        format json
+    }
+}

@@ -14,9 +14,9 @@ from app.storage.local import local_storage
 from app.workers.tasks_after_photo import enqueue_after_photo
 from app.workers.tasks_analysis import (
     enqueue_analysis,
-    regenerate_face_protocol_png_sync,
-    regenerate_personal_insights_sync,
-    regenerate_protocol_copy_sync,
+    enqueue_regenerate_face_protocol_png,
+    enqueue_regenerate_personal_insights,
+    enqueue_regenerate_protocol_copy,
 )
 from app.workers.tasks_report import enqueue_report
 
@@ -79,31 +79,28 @@ def regenerate_report(analysis_id: int, _: AdminAuth, db: Session = Depends(get_
     return {"ok": True}
 
 
-@router.post("/{analysis_id}/regenerate-protocol-copy")
+@router.post("/{analysis_id}/regenerate-protocol-copy", status_code=202)
 def regenerate_protocol_copy(analysis_id: int, _: AdminAuth, db: Session = Depends(get_db)) -> dict:
-    analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
-    if not analysis:
+    if not db.query(AnalysisRequest.id).filter(AnalysisRequest.id == analysis_id).first():
         raise not_found("Анализ не найден")
-    regenerate_protocol_copy_sync(db, analysis)
-    return {"ok": True}
+    enqueue_regenerate_protocol_copy(analysis_id)
+    return {"ok": True, "queued": True}
 
 
-@router.post("/{analysis_id}/regenerate-personal-insights")
+@router.post("/{analysis_id}/regenerate-personal-insights", status_code=202)
 def regenerate_personal_insights(analysis_id: int, _: AdminAuth, db: Session = Depends(get_db)) -> dict:
-    analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
-    if not analysis:
+    if not db.query(AnalysisRequest.id).filter(AnalysisRequest.id == analysis_id).first():
         raise not_found("Анализ не найден")
-    regenerate_personal_insights_sync(db, analysis)
-    return {"ok": True}
+    enqueue_regenerate_personal_insights(analysis_id)
+    return {"ok": True, "queued": True}
 
 
-@router.post("/{analysis_id}/regenerate-face-protocol")
+@router.post("/{analysis_id}/regenerate-face-protocol", status_code=202)
 def regenerate_face_protocol(analysis_id: int, _: AdminAuth, db: Session = Depends(get_db)) -> dict:
-    analysis = db.query(AnalysisRequest).filter(AnalysisRequest.id == analysis_id).first()
-    if not analysis:
+    if not db.query(AnalysisRequest.id).filter(AnalysisRequest.id == analysis_id).first():
         raise not_found("Анализ не найден")
-    regenerate_face_protocol_png_sync(db, analysis)
-    return {"ok": True}
+    enqueue_regenerate_face_protocol_png(analysis_id)
+    return {"ok": True, "queued": True}
 
 
 @router.post("/{analysis_id}/regenerate-after-photo")

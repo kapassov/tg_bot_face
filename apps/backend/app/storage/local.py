@@ -26,8 +26,20 @@ class LocalStorage:
         shutil.copyfile(source_path, target)
         return relative_path
 
-    def public_url(self, relative_path: str) -> str:
-        return f"{settings.backend_url.rstrip('/')}/storage/{relative_path.lstrip('/')}"
+    def public_url(self, relative_path: str, *, signed: bool = True, ttl_seconds: int = 24 * 3600) -> str:
+        """Return a URL to the stored file.
+
+        With signed=True (default) returns a signed, time-limited URL. Used for
+        public report HTML so visitors never get a raw, guessable path.
+        With signed=False returns the bare /api/storage/<path> URL which only
+        admins (JWT) can resolve — useful for the admin dashboard.
+        """
+        if signed:
+            # Imported lazily so storage module stays import-safe before settings.
+            from app.storage.signed import sign_storage_path
+
+            return sign_storage_path(relative_path, ttl_seconds=ttl_seconds)
+        return f"{settings.backend_url.rstrip('/')}/api/storage/{relative_path.lstrip('/')}"
 
 
 local_storage = LocalStorage()

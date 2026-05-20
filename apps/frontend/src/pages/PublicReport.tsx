@@ -18,9 +18,13 @@ const MAP_POINTS = [
 ];
 
 function assetUrl(asset?: Asset | string | null) {
+  // Public report uses signed URLs minted by the backend (asset.url).
+  // The raw .path → /api/storage/... endpoint requires admin auth and would
+  // 401 for end-users without a session cookie or signed token.
   if (!asset) return "";
   if (typeof asset === "string") return storageUrl(asset);
-  return storageUrl(asset.path) || asset.url || "";
+  if (asset.url) return asset.url;
+  return storageUrl(asset.path);
 }
 
 function statusClass(status?: string) {

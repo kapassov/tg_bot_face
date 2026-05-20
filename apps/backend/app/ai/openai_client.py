@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from openai import BadRequestError, OpenAI
+from PIL import Image, ImageOps
 from pydantic import ValidationError
+
+logger = logging.getLogger(__name__)
 
 from app.ai.gemini_client import repair_or_structure_with_gemini
 from app.ai.json_repair import parse_json_safely
@@ -41,9 +46,34 @@ def _chat_completion_with_temperature_fallback(client: OpenAI, **kwargs: Any):
 
 
 def _image_to_data_url(path: str) -> str:
+    """Read, EXIF-rotate and downscale the photo before encoding as data URL.
+
+    OpenAI vision charges per image tile (512px). A 12MP phone photo blown
+    straight into base64 wastes tokens and risks request-size limits; we
+    cap the longest edge at ``OPENAI_MAX_IMAGE_DIM`` (default 1600px) which
+    keeps face details intact while shrinking payloads ~10x.
+    """
     file_path = Path(path)
-    mime = "image/png" if file_path.suffix.lower() == ".png" else "image/jpeg"
-    return f"data:{mime};base64,{base64.b64encode(file_path.read_bytes()).decode('ascii')}"
+    max_dim = max(512, int(settings.openai_max_image_dim or 1600))
+    try:
+        with Image.open(file_path) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode not in {"RGB", "L"}:
+                im = im.convert("RGB")
+            w, h = im.size
+            scale = max_dim / max(w, h)
+            if scale < 1.0:
+                im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=88, optimize=True)
+            data = buf.getvalue()
+        mime = "image/jpeg"
+    except Exception:
+        # Fallback: send raw file if Pillow can't process it.
+        logger.warning("Image preprocessing failed for %s; sending raw bytes", path, exc_info=True)
+        data = file_path.read_bytes()
+        mime = "image/png" if file_path.suffix.lower() == ".png" else "image/jpeg"
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def _compose_stage_system_prompt(base_system_prompt: str | None, stage_prompt: str) -> str:

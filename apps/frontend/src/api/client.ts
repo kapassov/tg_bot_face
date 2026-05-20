@@ -17,10 +17,16 @@ const API_BASE = resolveApiBase();
 
 export const apiBase = API_BASE;
 
+/**
+ * Build a URL for a stored asset. The raw /storage StaticFiles mount was
+ * removed in v1.0 — assets now live behind /api/storage/<path> which
+ * authenticates via the admin session cookie (set on login) for the admin
+ * dashboard, or via signed ?exp&sig params for public report viewers.
+ */
 export function storageUrl(path?: string | null) {
   if (!path) return "";
-  if (path.startsWith("http")) return path;
-  return `${API_BASE}/storage/${path}`;
+  if (/^https?:\/\//.test(path) || path.startsWith("data:")) return path;
+  return `${API_BASE}/api/storage/${path.replace(/^\/+/, "")}`;
 }
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -32,8 +38,15 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const response = await fetch(`${API_BASE}${path}`, {
+    credentials: "include", // also send admin session cookie for /api/storage img tags
+    ...options,
+    headers,
+  });
   if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem("bella_admin_token");
+    }
     const error = await response.json().catch(() => ({ detail: "Ошибка запроса" }));
     throw new Error(error.detail || "Ошибка запроса");
   }

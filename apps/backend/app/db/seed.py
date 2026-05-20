@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sqlalchemy import text
+
 from app.ai.prompts import (
     AFTER_PHOTO_NEGATIVE_PROMPT,
     AFTER_PHOTO_PROMPT,
@@ -43,9 +45,14 @@ def _read_default_knowledge() -> str:
 
 
 def seed() -> None:
-    Base.metadata.create_all(bind=engine)
+    # In production we rely on Alembic; create_all is safe-noop if tables exist.
+    if not settings.is_production:
+        Base.metadata.create_all(bind=engine)
+    # Race-safe across multiple web workers: take an advisory lock on Postgres.
     db = SessionLocal()
     try:
+        if db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(984517325)"))
         admin = db.query(AdminUser).filter(AdminUser.email == settings.admin_email).first()
         if not admin:
             db.add(

@@ -50,7 +50,26 @@ def _regenerate_report(analysis_id: int) -> None:
         db.close()
 
 
-@celery_app.task(name="app.workers.tasks_report.regenerate_report_task", bind=True)
+import httpx
+from openai import APIConnectionError, APITimeoutError, RateLimitError
+
+from app.core.config import settings as _settings
+
+_RETRYABLE_REPORT = (
+    APIConnectionError, APITimeoutError, RateLimitError,
+    httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError,
+    ConnectionError, TimeoutError,
+)
+
+
+@celery_app.task(
+    name="app.workers.tasks_report.regenerate_report_task",
+    bind=True,
+    autoretry_for=_RETRYABLE_REPORT,
+    retry_kwargs={"max_retries": 2},
+    retry_backoff=True,
+    retry_jitter=True,
+)
 def regenerate_report_task(self, analysis_id: int) -> None:
     _regenerate_report(analysis_id)
 
@@ -59,4 +78,8 @@ def enqueue_report(analysis_id: int) -> None:
     try:
         regenerate_report_task.apply_async(args=[analysis_id], queue="report")
     except Exception:
+        if _settings.is_production:
+            logger.exception("Broker unavailable in production; refusing sync fallback")
+            raise
+        logger.warning("Broker unavailable; regenerating report synchronously (dev only)")
         _regenerate_report(analysis_id)

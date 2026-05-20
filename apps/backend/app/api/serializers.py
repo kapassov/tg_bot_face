@@ -176,7 +176,7 @@ def report_view_model(report: GeneratedReport, settings: BotSettings) -> dict[st
     user_name = generated_report.get("user_name") or (analysis.lead.name if analysis and analysis.lead else "Ваш протокол")
     protocol_path = analysis.face_protocol_image_path if analysis and analysis.face_protocol_version == "final_v1" else None
     if not protocol_path and analysis:
-        protocol_path = analysis.protocol_image_path or analysis.legacy_protocol_image_path
+        protocol_path = analysis.protocol_image_path
     after_status = (analysis.after_photo_status if analysis else None) or "PENDING"
     after_path = (analysis.after_photo_final_path or analysis.after_photo_path) if analysis else None
     after_state = "ready" if after_path and after_status in {"APPROVED", "COMPLETED"} else "pending"
@@ -348,16 +348,11 @@ def analysis_dict(analysis: AnalysisRequest, compact: bool = False) -> dict:
         "selected_problems": analysis.selected_problems or [],
         "original_photo_path": analysis.original_photo_path,
         "protocol_image_path": analysis.protocol_image_path,
-        "protocol_image_url": analysis.protocol_image_url,
         "protocol_version": analysis.protocol_version,
-        "protocol_slide_paths": analysis.protocol_slide_paths or [],
-        "protocol_slide_copy": analysis.protocol_slide_copy or {},
         "face_protocol_version": analysis.face_protocol_version,
         "face_protocol_image_path": analysis.face_protocol_image_path,
         "protocol_copy_json": analysis.protocol_copy_json or {},
         "personal_insight_json": analysis.personal_insight_json or {},
-        "legacy_protocol_image_path": analysis.legacy_protocol_image_path,
-        "legacy_protocol_image_url": analysis.legacy_protocol_image_url,
         "after_photo_path": analysis.after_photo_path,
         "after_photo_status": analysis.after_photo_status,
         "after_photo_plan": analysis.after_photo_plan or {},
@@ -425,22 +420,10 @@ def analysis_dict(analysis: AnalysisRequest, compact: bool = False) -> dict:
 def report_public_dict(report: GeneratedReport, settings: BotSettings) -> dict:
     view_model = report_view_model(report, settings)
     analysis = report.analysis
-    protocol_slides = []
-    if analysis:
-        if analysis.face_protocol_version == "final_v1" and analysis.face_protocol_image_path:
-            protocol_slides = [analysis.face_protocol_image_path]
-        elif analysis.protocol_version == "v4":
-            protocol_slides = analysis.protocol_slide_paths or []
-        else:
-            protocol_slides = analysis.protocol_slide_paths or []
-            image_slides = [
-                image.path
-                for image in sorted(analysis.images, key=lambda item: (item.metadata_json or {}).get("slide", item.id))
-                if image.kind == "protocol_slide" and image.path
-            ]
-            protocol_slides = protocol_slides or image_slides
-    protocol = protocol_slides[0] if protocol_slides else (
-        analysis.legacy_protocol_image_path if analysis and analysis.protocol_version not in {"v2", "v3", "v4"} else None
+    protocol = (
+        analysis.face_protocol_image_path
+        if analysis and analysis.face_protocol_version == "final_v1"
+        else (analysis.protocol_image_path if analysis else None)
     )
     return {
         "token": report.public_token,
@@ -448,12 +431,10 @@ def report_public_dict(report: GeneratedReport, settings: BotSettings) -> dict:
         "lead": {"name": view_model["user"]["name"]},
         "images": {
             "original": analysis.original_photo_path if analysis else None,
-            "protocol": analysis.face_protocol_image_path if analysis and analysis.face_protocol_version == "final_v1" else protocol,
-            "protocol_slides": protocol_slides,
-            "protocol_version": analysis.face_protocol_version or analysis.protocol_version if analysis else None,
+            "protocol": protocol,
+            "protocol_version": (analysis.face_protocol_version or analysis.protocol_version) if analysis else None,
             "face_protocol": analysis.face_protocol_image_path if analysis else None,
             "face_protocol_version": analysis.face_protocol_version if analysis else None,
-            "legacy_protocol": analysis.legacy_protocol_image_path if analysis else None,
             "after": (analysis.after_photo_final_path or analysis.after_photo_path) if analysis else None,
         },
         "cta": {

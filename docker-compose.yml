@@ -1,170 +1,165 @@
+# ════════════════════════════════════════════════════════════════
+#  Production-ready docker-compose for Bella Vladi Face Protocol.
+#  Designed for single-VPS deploys (4–8 vCPU / 8–16 GB RAM) targeting
+#  ~5K users. Run behind an HTTPS reverse proxy (e.g. Caddy or Nginx)
+#  that terminates TLS and forwards to :8000 / :5173.
+# ════════════════════════════════════════════════════════════════
+x-backend-base: &backend-base
+  build:
+    context: ./apps/backend
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot}
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
+    PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
+    FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+    LOCAL_STORAGE_PATH: /app/storage
+    ENVIRONMENT: ${ENVIRONMENT:-production}
+    LOG_FORMAT: ${LOG_FORMAT:-json}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+  volumes:
+    - backend_storage:/app/storage
+
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: bella_vladi_bot
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-bella_vladi_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Bound only to localhost — never reachable from outside the host.
+    ports:
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d bella_vladi_bot"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-bella_vladi_bot}"]
       interval: 5s
       timeout: 5s
       retries: 10
+    command: >
+      postgres
+      -c max_connections=200
+      -c shared_buffers=256MB
+      -c effective_cache_size=1GB
+      -c work_mem=8MB
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
-
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minio
-      MINIO_ROOT_PASSWORD: minio12345
-    ports:
-      - "9000:9000"
-      - "9001:9001"
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
-      - minio_data:/data
+      - redis_data:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
+  # ── Web API (FastAPI) ──────────────────────────────────────────
   backend:
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
-      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-      LOCAL_STORAGE_PATH: /app/storage
-    command: sh -c "alembic upgrade head && python -m app.db.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers $${WEB_CONCURRENCY:-2}"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
+    <<: *backend-base
+    command: >
+      sh -c "alembic upgrade head && python -m app.db.seed
+      && uvicorn app.main:app --host 0.0.0.0 --port 8000
+      --workers $${WEB_CONCURRENCY:-4} --no-access-log"
     ports:
-      - "8000:8000"
-    volumes:
-      - backend_storage:/app/storage
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=2).status==200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
 
+  # ── Celery workers — one container per logical queue ───────────
   worker_analysis:
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
-      LOCAL_STORAGE_PATH: /app/storage
-      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-    command: sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q analysis --concurrency=$${ANALYSIS_WORKER_CONCURRENCY:-2} --hostname=analysis@%h"
-    depends_on:
-      - backend
-      - redis
-    volumes:
-      - backend_storage:/app/storage
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q analysis
+      --concurrency=$${ANALYSIS_WORKER_CONCURRENCY:-4} --hostname=analysis@%h --without-gossip --without-mingle"
 
   worker_report:
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
-      LOCAL_STORAGE_PATH: /app/storage
-      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-    command: sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q report --concurrency=$${REPORT_WORKER_CONCURRENCY:-1} --hostname=report@%h"
-    depends_on:
-      - backend
-      - redis
-    volumes:
-      - backend_storage:/app/storage
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q report
+      --concurrency=$${REPORT_WORKER_CONCURRENCY:-2} --hostname=report@%h --without-gossip --without-mingle"
 
   worker_after_photo:
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
-      LOCAL_STORAGE_PATH: /app/storage
-      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-    command: sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q after_photo --concurrency=$${AFTER_PHOTO_WORKER_CONCURRENCY:-1} --hostname=after-photo@%h"
-    depends_on:
-      - backend
-      - redis
-    volumes:
-      - backend_storage:/app/storage
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q after_photo
+      --concurrency=$${AFTER_PHOTO_WORKER_CONCURRENCY:-2} --hostname=after-photo@%h --without-gossip --without-mingle"
 
   worker_telegram:
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
-      LOCAL_STORAGE_PATH: /app/storage
-      BACKEND_URL: ${BACKEND_URL:-http://localhost:8000}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5173}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-    command: sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q telegram --concurrency=$${TELEGRAM_WORKER_CONCURRENCY:-4} --hostname=telegram@%h"
-    depends_on:
-      - backend
-      - redis
-    volumes:
-      - backend_storage:/app/storage
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q telegram
+      --concurrency=$${TELEGRAM_WORKER_CONCURRENCY:-4} --hostname=telegram@%h --without-gossip --without-mingle"
 
+  worker_broadcast:
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q broadcast
+      --concurrency=$${BROADCAST_WORKER_CONCURRENCY:-2} --hostname=broadcast@%h --without-gossip --without-mingle"
+
+  worker_maintenance:
+    <<: *backend-base
+    command: >
+      sh -c "celery -A app.workers.celery_app worker --loglevel=info -Q maintenance
+      --concurrency=1 --hostname=maintenance@%h --without-gossip --without-mingle"
+
+  # ── Celery Beat scheduler ──────────────────────────────────────
+  beat:
+    <<: *backend-base
+    command: celery -A app.workers.celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+
+  # ── Bot polling fallback (only when not running webhook mode) ──
   bot_polling:
-    profiles:
-      - polling
-    build:
-      context: ./apps/backend
-    env_file:
-      - path: .env
-        required: false
+    <<: *backend-base
+    profiles: ["polling"]
     environment:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/bella_vladi_bot}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       LOCAL_STORAGE_PATH: /app/storage
       TELEGRAM_UPDATE_MODE: polling
+      ENVIRONMENT: ${ENVIRONMENT:-development}
     command: python -m app.bot.main
-    depends_on:
-      - backend
-      - redis
-    volumes:
-      - backend_storage:/app/storage
 
+  # ── Frontend (admin SPA + public report frontend) ──────────────
   frontend:
     build:
       context: ./apps/frontend
       args:
-        VITE_API_URL: http://localhost:8000
+        VITE_API_URL: ${VITE_API_URL:-/}
+    restart: unless-stopped
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     depends_on:
       - backend
 
+  # ── Flower for queue introspection (private, behind reverse proxy) ─
+  flower:
+    <<: *backend-base
+    profiles: ["monitor"]
+    command: celery -A app.workers.celery_app flower --port=5555 --basic_auth=${FLOWER_BASIC_AUTH:-admin:flower}
+    ports:
+      - "127.0.0.1:5555:5555"
+
 volumes:
   postgres_data:
-  minio_data:
+  redis_data:
   backend_storage:

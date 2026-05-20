@@ -173,12 +173,24 @@ def _generate_after_photo(analysis_id: int, preferred_intensity: str | None = No
         db.close()
 
 
+import httpx
+
+_RETRYABLE_AFTER_PHOTO = (
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
 @celery_app.task(
     name="app.workers.tasks_after_photo.generate_after_photo_task",
     bind=True,
-    autoretry_for=(),
+    autoretry_for=_RETRYABLE_AFTER_PHOTO,
     retry_kwargs={"max_retries": settings.after_photo_retry_count},
     retry_backoff=True,
+    retry_jitter=True,
 )
 def generate_after_photo_task(self, analysis_id: int, preferred_intensity: str | None = None) -> None:
     _generate_after_photo(analysis_id, preferred_intensity)
@@ -188,4 +200,8 @@ def enqueue_after_photo(analysis_id: int, preferred_intensity: str | None = None
     try:
         generate_after_photo_task.apply_async(args=[analysis_id, preferred_intensity], queue="after_photo")
     except Exception:
+        if settings.is_production:
+            logger.exception("Broker unavailable in production; refusing sync fallback")
+            raise
+        logger.warning("Broker unavailable; running after-photo synchronously (dev only)")
         _generate_after_photo(analysis_id, preferred_intensity)
